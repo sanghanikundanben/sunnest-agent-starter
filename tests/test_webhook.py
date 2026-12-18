@@ -454,3 +454,32 @@ def test_db_failure_during_mark_message_failed_logs_both_and_returns_500(
     assert "Secondary database error while marking message_id=wamid.double_fail failed" in log_text
     assert "disk I/O error" in log_text
     assert "Secondary database error while reading lead_status" in log_text
+
+
+def test_all_leads_closes_sqlite_connection(client, monkeypatch):
+    opened_connections = []
+    closed_connections = []
+    real_connect = sqlite3.connect
+
+    class TrackedConnection(sqlite3.Connection):
+        def close(self):
+            closed_connections.append(self)
+            super().close()
+
+    def tracked_connect(*args, **kwargs):
+        conn = real_connect(*args, factory=TrackedConnection, **kwargs)
+        opened_connections.append(conn)
+        return conn
+
+    db.get_lead("+919800000071")
+    db.get_lead("+919800000072")
+
+    monkeypatch.setattr(sqlite3, "connect", tracked_connect)
+    leads = db.all_leads()
+
+    assert [lead["phone"] for lead in leads[:2]] == [
+        "+919800000072",
+        "+919800000071",
+    ]
+    assert len(opened_connections) == 1
+    assert closed_connections == opened_connections

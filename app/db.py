@@ -348,8 +348,9 @@ def update_lead(phone, **fields):
 
 
 def all_leads():
-    with get_conn() as conn:
-        return [dict(r) for r in conn.execute("SELECT * FROM leads ORDER BY updated_at DESC")]
+    with _tx() as conn:
+        rows = conn.execute("SELECT * FROM leads ORDER BY updated_at DESC").fetchall()
+        return [dict(r) for r in rows]
 
 
 def add_message(phone, role, content):

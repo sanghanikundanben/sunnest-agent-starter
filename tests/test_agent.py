@@ -20,7 +20,16 @@ def isolated_db(tmp_path, monkeypatch):
 
 def _make_tool_call(call_id, name, arguments):
     fn = SimpleNamespace(name=name, arguments=arguments)
-    return SimpleNamespace(id=call_id, type="function", function=fn)
+    return SimpleNamespace(
+        id=call_id,
+        type="function",
+        function=fn,
+        model_dump=lambda: {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name, "arguments": arguments},
+        },
+    )
 
 
 def _make_response(content="", tool_calls=None):
@@ -35,7 +44,8 @@ def test_build_messages_preserves_system_prompt_when_history_exceeds_max(
     phone = "+919800000301"
 
     for i in range(10):
-        db.add_conversation_turn(phone, f"user-{i}", f"assistant-{i}")
+        db.add_message(phone, "user", f"user-{i}")
+        db.add_message(phone, "assistant", f"assistant-{i}")
 
     messages = agent.build_messages(phone)
     assert len(messages) == 7  # 1 system + 6 recent messages
@@ -73,7 +83,8 @@ def test_build_messages_empty_history_and_long_chat_name_retention(
         timeline="2 months",
     )
     for i in range(8):
-        db.add_conversation_turn(phone, f"msg-{i}", f"reply-{i}")
+        db.add_message(phone, "user", f"msg-{i}")
+        db.add_message(phone, "assistant", f"reply-{i}")
 
     msgs = agent.build_messages(phone)
     assert len(msgs) == 5
