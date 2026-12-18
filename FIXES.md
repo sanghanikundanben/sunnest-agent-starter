@@ -217,17 +217,31 @@ Ran `venv/bin/python -m pytest -v`:
 ## 5. Unsupported Booking Confirmation Claims (Rescheduling & Uncollected Address)
 
 ### Root Cause
-- `SYSTEM_PROMPT` in `app/prompts.py` (previously lines 11–18), which `app/agent.py` injects via `build_messages()` (lines 46–57), prohibited inventing prices, discounts, subsidy amounts, or slots, but did not prohibit promising unsupported capabilities like rescheduling an appointment or claiming a technician will visit a customer's street address (when only `city` is collected and stored, and no rescheduling tool exists).
+- `SYSTEM_PROMPT` in `app/prompts.py` (previously lines 11–18), which `app/agent.py` passes as the system message in `build_messages()` (lines 46–57), prohibited inventing prices, discounts, subsidy amounts, or slots, but did not forbid promising unsupported backend features (rescheduling a booked visit) or claiming a technician would visit a specific address.
+- Because `app/tools.py` only collects `name`, `city`, `roof_ownership`, `monthly_bill`, and `timeline` (never a street address) and has no rescheduling tool, the live Groq model filled in generic confirmation phrases (`"If you need to reschedule, just let me know."` and `"Our technician will meet you at your address."`) that were unsupported by the backend and `data/faq.md`.
 
-### Files Modified
-- `app/prompts.py`
-- `tests/test_agent.py`
-- `FIXES.md`
+### Original Behavior & Reproduction
+1. **Live API reproduction:**
+   - Start the server (`uvicorn app.main:app`) with a valid `LLM_API_KEY` in `.env` and chat as a qualified customer via `python scripts/chat.py +919800000001` (or `POST /webhook/message`), provide all qualifying details, and request to book an available slot (e.g., `S1` or `S5`).
+   - Before the fix, after `book_site_visit` succeeded, the model's confirmation reply included unsupported promises such as `"If you need to reschedule, just let me know."` and `"Our technician will meet you at your address."`.
+2. **Automated reproduction (`tests/test_agent.py`):**
+   - `test_system_prompt_forbids_rescheduling_and_uncollected_address_claims`
+   - `test_booking_turn_passes_unsupported_claim_guardrails_and_preserves_tools`
+   - **Expected failure before the fix:** Both tests fail on assertions checking that `SYSTEM_PROMPT` (and the system messages sent during `agent.respond()`) explicitly forbid rescheduling offers and address-visit claims, because those rules were absent from `app/prompts.py`.
+   - **Passing behavior after the fix:** `build_messages()` retains the new guardrails even across long conversations (`MAX_HISTORY` trimming), only `city` (never `address`) appears in the known customer record, `TOOL_SCHEMAS` remains unchanged without reschedule/address fields, and every LLM turn receives the explicit prohibition rules.
+
+### Relevant Source Files
+- `app/prompts.py` (modified — lines 15–17)
+- `app/agent.py` (inspected — `build_messages`, lines 46–57; `_format_lead_context`, lines 22–43)
+- `app/tools.py` (inspected — `TOOL_SCHEMAS`, `save_lead_details`, `book_site_visit`)
+- `data/faq.md` (inspected — verified supported facts)
+- `tests/test_agent.py` (modified — added regression tests)
+- `FIXES.md` (modified)
 
 ### Technical Solution
 - Updated `SYSTEM_PROMPT` in `app/prompts.py` (lines 15–17) to explicitly instruct the assistant:
   - Never promise or offer to reschedule an appointment (direct customers to `handoff_to_human` instead if they ask to change a booked visit).
-  - Never claim a technician or team will visit or meet at a specific address (since only `city` is collected/stored).
+  - Never claim a technician or team will visit or meet at a specific address (since street addresses are not collected or stored; only `city` is recorded).
   - Only state facts and make promises explicitly supported by the available tools and `data/faq.md`.
 - Kept the API contract, backend tools, database schema, and `app/agent.py` orchestration unchanged without adding rescheduling or address-collection functionality.
 
