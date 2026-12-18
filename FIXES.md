@@ -103,3 +103,59 @@ Using temporary SQLite databases and mocked `agent.respond`:
 ### Complete Test Suite Results
 Ran `venv/bin/python -m pytest -v`:
 - `28 passed` (`10` in `tests/test_booking.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).
+
+---
+
+## 3. Solar Bill Parsing, System Sizing, Lead Preservation & Lead Qualification Rules
+
+### Root Cause
+1. **Broken bill parsing (`app/tools.py`, `parse_bill`, previously lines 11–14):** `re.search(r"\d+", str(text))` stopped at commas and ignored `k` suffixes, turning `'3k'` into `3` and `'₹4,500'` into `4` (causing false disqualifications under `MIN_BILL = 1500`).
+2. **Truncated system size math (`app/tools.py`, `estimate_system`, previously line 26):** Used integer floor division `bill // 900` instead of `bill / 900` rounded to 1 decimal place (e.g. `3500 // 900 = 3` instead of `3.9` kW).
+3. **First-message data loss & invalid overwrites (`app/db.py`, `update_lead` previously lines 312–318; `app/tools.py`, `save_lead_details` previously lines 71–87):**
+   - Calling `db.update_lead(phone, **fields)` before `db.get_lead(phone)` on a brand-new customer executed `UPDATE leads ... WHERE phone = ?` against 0 rows, silently dropping first-message details.
+   - Passing an unparseable `monthly_bill` (e.g. `"not sure"`) to `save_lead_details` assigned `fields["monthly_bill"] = None`, overwriting an existing valid bill in SQLite with `NULL`.
+4. **Incomplete Python qualification checks (`app/tools.py`, `evaluate_lead`, previously lines 90–102):** Only checked `all(lead.get(k) for k in needed)` for `timeline` and only checked 3 negative words for `roof_ownership`, allowing leads with timelines beyond 6 months (e.g., `"next year"`, `"12 months"`) or non-owner terms (e.g., `"tenant"`) to be marked `"qualified"`.
+
+### Original Behavior & Reproduction
+- `tools.parse_bill("3k")` returned `3`; `tools.parse_bill("₹4,500")` returned `4`.
+- `tools.estimate_system("3500")["system_kw"]` returned `3` instead of `3.9`.
+- `tools.save_lead_details("+919800000101", name="Kiran", ...)` on a new phone left fields unsaved when `update_lead` ran before row creation, and a subsequent `monthly_bill="not sure"` erased an existing `4500` bill.
+- `tools.save_lead_details(..., timeline="next year")` returned `"qualified"` instead of `"disqualified"`.
+- Automated reproduction: `tests/test_qualification.py` reproduces and tests all bill formats, invalid/ambiguous inputs, system sizing rounding/bounds, first-message persistence, invalid update preservation, and all 4 qualification rules + boundary cases.
+
+### Files Modified
+- `app/db.py`
+- `app/tools.py`
+- `tests/test_qualification.py` (new)
+- `FIXES.md`
+
+### Technical Solution
+- **Strict bill parser (`app/tools.py`, `parse_bill`, lines 12–69):**
+  - Supports `₹4,500`, `4500`, `3k`, `2.5k`, `₹2,500`, `Rs. 3,500`, `1,20,000`, numeric `int`/`float`, and optional space before `k` (`"2.5 k"`).
+  - Rejects `None`, booleans, empty strings, `<= 0` / negative numbers, `NaN`/`inf`, non-rupee units (`kw`, `kwh`, `units`), malformed commas (`4,50`), multiple numbers (`3k-4k`, `2000 to 3000`), and unrecognized suffixes (`3m`), returning `None`.
+- **Exact system sizing (`app/tools.py`, `calculate_system_kw` & `estimate_system`, lines 77–92):**
+  - Computes `round(max(1.0, min(10.0, bill / 900)), 1)` and rounds `price_min` / `price_max` cleanly (`int(round(kw * 55000))`, `int(round(kw * 65000))`).
+- **Atomic lead creation & non-destructive updates (`app/db.py`, `get_lead` lines 301–310, `update_lead` lines 326–338; `app/tools.py`, `save_lead_details` lines 130–184):**
+  - `db.update_lead` runs inside `_tx(immediate=True)` and ensures the row exists (`INSERT OR IGNORE INTO leads ...`) before running `UPDATE`.
+  - `save_lead_details` ignores invalid/empty updates (such as `monthly_bill="not sure"` or blank `name`/`city` or unclear `roof_ownership`/`timeline` when valid data already exists) so valid lead details are preserved, and updates `system_kw` alongside valid `monthly_bill` values.
+- **Python-enforced qualification (`app/db.py`, `is_roof_owned` lines 399–414, `is_timeline_within_6_months` lines 417–463, `_check_booking_eligibility` lines 466–483; `app/tools.py`, `evaluate_lead` lines 187–217):**
+  - `evaluate_lead` enforces all 4 rules in Python: roof owned (`is_roof_owned(...) is True`), city in `SERVICE_AREA`, `monthly_bill >= 1500`, and timeline within 6 months (`is_timeline_within_6_months(...) is True`, accepting `<= 6 months` / `<= 26 weeks` / `<= 180 days` and rejecting `> 6 months`, `6+ months`, `next year`, `1 year`, etc.), plus `name`.
+  - `_check_booking_eligibility` in `app/db.py` enforces all 4 rules inside `book_slot()` as well, preventing booking even if an external write set `status = 'qualified'`.
+
+### Regression Tests Added (`tests/test_qualification.py`)
+Using temporary SQLite databases:
+- `test_parse_bill_valid_formats` (15 parametrized cases)
+- `test_parse_bill_rejects_invalid_and_ambiguous` (24 parametrized cases)
+- `test_estimate_system_rounding_and_bounds`
+- `test_first_message_creates_lead_and_saves_all_details`
+- `test_invalid_updates_preserve_existing_valid_lead_info`
+- `test_qualification_valid_service_area_cities` (6 parametrized cases)
+- `test_qualification_rejects_outside_service_area`
+- `test_qualification_rejects_non_owned_roof` (6 parametrized cases)
+- `test_qualification_bill_boundary_1500`
+- `test_qualification_timeline_rules_and_6_month_boundary` (20 parametrized cases)
+- `test_ai_cannot_mark_unqualified_lead_as_qualified_or_book`
+
+### Complete Test Suite Results
+Ran `venv/bin/python -m pytest -v`:
+- `105 passed` (`10` in `tests/test_booking.py`, `77` in `tests/test_qualification.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).

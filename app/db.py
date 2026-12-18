@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -298,24 +299,43 @@ def get_lead_status(phone):
 
 
 def get_lead(phone):
-    with get_conn() as conn:
+    with _tx(immediate=True) as conn:
         row = conn.execute("SELECT * FROM leads WHERE phone = ?", (phone,)).fetchone()
         if row is None:
             conn.execute(
-                "INSERT INTO leads (phone, status, updated_at) VALUES (?, 'new', ?)",
+                "INSERT OR IGNORE INTO leads (phone, status, updated_at) VALUES (?, 'new', ?)",
                 (phone, now()),
             )
             row = conn.execute("SELECT * FROM leads WHERE phone = ?", (phone,)).fetchone()
         return dict(row)
 
 
+_LEAD_COLUMNS = {
+    "name",
+    "city",
+    "roof_ownership",
+    "monthly_bill",
+    "timeline",
+    "system_kw",
+    "status",
+    "visit_slot",
+    "updated_at",
+}
+
+
 def update_lead(phone, **fields):
-    if not fields:
+    clean = {k: v for k, v in fields.items() if k in _LEAD_COLUMNS}
+    if not clean:
         return
-    fields["updated_at"] = now()
-    cols = ", ".join(f"{k} = ?" for k in fields)
-    with get_conn() as conn:
-        conn.execute(f"UPDATE leads SET {cols} WHERE phone = ?", (*fields.values(), phone))
+    timestamp = now()
+    clean["updated_at"] = timestamp
+    cols = ", ".join(f"{k} = ?" for k in clean)
+    with _tx(immediate=True) as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO leads (phone, status, updated_at) VALUES (?, 'new', ?)",
+            (phone, timestamp),
+        )
+        conn.execute(f"UPDATE leads SET {cols} WHERE phone = ?", (*clean.values(), phone))
 
 
 def all_leads():
@@ -360,6 +380,89 @@ def get_slot(slot_id):
         return dict(row) if row else None
 
 
+_WORD_NUMBERS = {
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+}
+
+
+def is_roof_owned(value):
+    """Return True if customer owns roof, False if rented/not owned, None if unclear."""
+    if value is None:
+        return None
+    norm = re.sub(r"[^a-z0-9\s']", " ", str(value).lower()).strip()
+    if not norm:
+        return None
+    if re.search(
+        r"\b(rent|rented|renting|tenant|lease|leased|landlord|pg|"
+        r"not\s+own|not\s+owned|don'?t\s+own|do\s+not\s+own|no)\b",
+        norm,
+    ):
+        return False
+    if re.search(r"\b(own|owned|owner|self|yes|yeah|yep|haan|ha|true)\b", norm):
+        return True
+    return None
+
+
+def is_timeline_within_6_months(value):
+    """Return True if timeline is within 6 months, False if beyond/non-committal, None if unclear."""
+    if value is None:
+        return None
+    norm = str(value).strip().lower()
+    if not norm:
+        return None
+    for word, digit in _WORD_NUMBERS.items():
+        norm = re.sub(rf"\b{word}\b", digit, norm)
+
+    if re.search(
+        r"\b(not\s+within|next\s+year|after\s+a\s+year|in\s+a\s+year|"
+        r"later|someday|exploring|just\s+exploring|no\s+rush|"
+        r"not\s+decided|undecided)\b",
+        norm,
+    ):
+        return False
+    if re.search(r"\b(?:more\s+than|over|above|after|beyond)\s+6\s*(?:months?|mos?)\b", norm):
+        return False
+    if re.search(r"(?:^|\b)6\s*\+\s*(?:months?|mos?)\b", norm):
+        return False
+
+    years = re.findall(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", norm)
+    if years:
+        return max(float(y) for y in years) <= 0.5
+
+    months = re.findall(r"(\d+(?:\.\d+)?)\s*(?:months?|mos?)\b", norm)
+    if months:
+        return max(float(m) for m in months) <= 6.0
+
+    weeks = re.findall(r"(\d+(?:\.\d+)?)\s*(?:weeks?|wks?)\b", norm)
+    if weeks:
+        return max(float(w) for w in weeks) <= 26.0
+
+    days = re.findall(r"(\d+(?:\.\d+)?)\s*(?:days?)\b", norm)
+    if days:
+        return max(float(d) for d in days) <= 180.0
+
+    if re.search(r"\bhalf\s+(?:a\s+)?year\b", norm):
+        return True
+    if re.search(
+        r"\b(immediate|immediately|asap|right\s+now|now|today|"
+        r"this\s+week|next\s+week|this\s+month|next\s+month|soon|urgent)\b",
+        norm,
+    ):
+        return True
+    return None
+
+
 def _check_booking_eligibility(lead):
     if lead.get("status") == "booked" or lead.get("visit_slot"):
         return "lead already has a booked site visit"
@@ -369,11 +472,14 @@ def _check_booking_eligibility(lead):
     if city and city.strip().lower() not in SERVICE_AREA:
         return "lead city is outside service area"
     roof = lead.get("roof_ownership")
-    if roof and roof.strip().lower() in ("rented", "rent", "no"):
+    if roof is not None and is_roof_owned(roof) is not True:
         return "lead does not own the roof"
     bill = lead.get("monthly_bill")
     if bill is not None and bill < MIN_BILL:
         return "lead monthly bill is below minimum"
+    timeline = lead.get("timeline")
+    if timeline is not None and is_timeline_within_6_months(timeline) is not True:
+        return "lead installation timeline is not within 6 months"
     return None
 
 

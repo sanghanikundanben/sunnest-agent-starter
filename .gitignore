@@ -13,3 +13,7 @@ venv/
 
 # Test cache
 .pytest_cache/
+
+# SQLite temporary files
+*.db-shm
+*.db-wal
