@@ -40,7 +40,7 @@ uvicorn app.main:app --reload
 python scripts/chat.py +919800000001   # chat with it in your terminal
 ```
 
-Or with Docker: `docker build -t sunnest . && docker run --env-file .env -p 8000:8000 sunnest`
+Or with Docker: `docker build -t sunnest . && docker run --env-file .env -p 10000:10000 sunnest`
 
 ## API contract (do not change it, we test against it)
 

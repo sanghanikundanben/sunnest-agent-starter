@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 from app import config, db, tools
@@ -287,3 +289,98 @@ def test_ai_cannot_mark_unqualified_lead_as_qualified_or_book(isolated_db):
     db.update_lead(phone, status="qualified")
     res = tools.book_site_visit(phone, "S1")
     assert res == {"ok": False, "reason": "lead installation timeline is not within 6 months"}
+
+
+def test_six_calendar_month_boundary_and_over_180_days(isolated_db, monkeypatch):
+    # From 2026-12-18, 6 calendar months ends on 2027-06-18 (182 days).
+    monkeypatch.setattr(db, "_today_ist", lambda: date(2026, 12, 18))
+
+    assert db.is_timeline_within_6_months("6 months") is True
+    assert db.is_timeline_within_6_months("182 days") is True
+    assert db.is_timeline_within_6_months("183 days") is False
+    assert db.is_timeline_within_6_months("26 weeks") is True
+    assert db.is_timeline_within_6_months("27 weeks") is False
+    assert db.is_timeline_within_6_months("June 18, 2027") is True
+    assert db.is_timeline_within_6_months("2027-06-18") is True
+    assert db.is_timeline_within_6_months("June 19, 2027") is False
+    assert db.is_timeline_within_6_months("2027-06-19") is False
+
+    # End-of-month clamping: 2026-08-31 + 6 calendar months -> 2027-02-28 (181 days).
+    monkeypatch.setattr(db, "_today_ist", lambda: date(2026, 8, 31))
+    assert db.is_timeline_within_6_months("181 days") is True
+    assert db.is_timeline_within_6_months("182 days") is False
+    assert db.is_timeline_within_6_months("26 weeks") is False
+
+    # Verify save_lead_details qualifies 182 days on 2026-12-18.
+    monkeypatch.setattr(db, "_today_ist", lambda: date(2026, 12, 18))
+    res = tools.save_lead_details(
+        "+919800000107",
+        name="Tarun",
+        city="Ahmedabad",
+        roof_ownership="own",
+        monthly_bill="3000",
+        timeline="182 days",
+    )
+    assert res["status"] == "qualified"
+
+
+@pytest.mark.parametrize(
+    ("timeline", "expected_status"),
+    [
+        ("by May 2027", "qualified"),
+        ("15 May 2027", "qualified"),
+        ("2027-05-15", "qualified"),
+        ("July 2027", "disqualified"),
+        ("in August 2027", "disqualified"),
+        ("2027-07-01", "disqualified"),
+        ("June 2027", "qualifying"),
+        ("May", "qualifying"),
+        ("sometime next quarter", "qualifying"),
+        ("2027-02-30", "qualifying"),
+        ("31 Feb 2027", "qualifying"),
+        ("2025-01-01", "disqualified"),
+        ("15 May 2025", "disqualified"),
+        ("May 15, 2025", "disqualified"),
+        ("January 2025", "disqualified"),
+        ("November 2026", "disqualified"),
+    ],
+)
+def test_target_date_and_ambiguous_timeline_qualification(
+    isolated_db, monkeypatch, timeline, expected_status
+):
+    monkeypatch.setattr(db, "_today_ist", lambda: date(2026, 12, 18))
+    phone = f"+91980003{abs(hash(timeline)) % 10000:04d}"
+    res = tools.save_lead_details(
+        phone,
+        name="Kavya",
+        city="Surat",
+        roof_ownership="own",
+        monthly_bill="3500",
+        timeline=timeline,
+    )
+    assert res["status"] == expected_status
+
+
+def test_past_timeline_cannot_book_even_if_status_forced_qualified(
+    isolated_db, monkeypatch
+):
+    monkeypatch.setattr(db, "_today_ist", lambda: date(2026, 12, 18))
+    for idx, past_timeline in enumerate(("2025-01-01", "15 May 2025", "January 2025")):
+        phone = f"+91980004000{idx}"
+        res = tools.save_lead_details(
+            phone,
+            name="Kavya",
+            city="Surat",
+            roof_ownership="own",
+            monthly_bill="3500",
+            timeline=past_timeline,
+        )
+        assert res["status"] == "disqualified"
+
+        db.update_lead(phone, status="qualified")
+        booking = tools.book_site_visit(phone, "S1")
+        assert booking == {
+            "ok": False,
+            "reason": "lead installation timeline is not within 6 months",
+        }
+        assert db.get_slot("S1")["booked"] == 0

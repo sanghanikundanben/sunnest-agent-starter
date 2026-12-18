@@ -1,3 +1,4 @@
+import calendar
 import json
 import logging
 import os
@@ -5,8 +6,9 @@ import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from app.config import DB_PATH, MIN_BILL, SERVICE_AREA
 
@@ -442,8 +444,121 @@ def is_roof_owned(value):
     return None
 
 
-def is_timeline_within_6_months(value):
-    """Return True if timeline is within 6 months, False if beyond/non-committal, None if unclear."""
+_IST = ZoneInfo("Asia/Kolkata")
+
+_MONTH_NAMES = {
+    "january": 1,
+    "jan": 1,
+    "february": 2,
+    "feb": 2,
+    "march": 3,
+    "mar": 3,
+    "april": 4,
+    "apr": 4,
+    "may": 5,
+    "june": 6,
+    "jun": 6,
+    "july": 7,
+    "jul": 7,
+    "august": 8,
+    "aug": 8,
+    "september": 9,
+    "sep": 9,
+    "sept": 9,
+    "october": 10,
+    "oct": 10,
+    "november": 11,
+    "nov": 11,
+    "december": 12,
+    "dec": 12,
+}
+_MONTH_PATTERN = "|".join(sorted(_MONTH_NAMES, key=len, reverse=True))
+
+
+def _today_ist():
+    return datetime.now(_IST).date()
+
+
+def _add_calendar_months(start_date, months):
+    total_months = (start_date.year * 12 + (start_date.month - 1)) + months
+    year = total_months // 12
+    month = (total_months % 12) + 1
+    day = min(start_date.day, calendar.monthrange(year, month)[1])
+    return date(year, month, day)
+
+
+_NO_DATE_MATCH = object()
+
+
+def _evaluate_target_dates(norm, today, cutoff):
+    """Evaluate explicit calendar target dates against today..cutoff; return bool, None, or _NO_DATE_MATCH."""
+    # 1. Explicit YYYY-MM-DD dates.
+    iso_matches = re.findall(r"\b(\d{4})-(\d{2})-(\d{2})\b", norm)
+    if iso_matches:
+        parsed = []
+        for y, m, d in iso_matches:
+            try:
+                dt = date(int(y), int(m), int(d))
+            except ValueError:
+                return None
+            if dt < today:
+                return False
+            parsed.append(dt)
+        return max(parsed) <= cutoff
+
+    # 2. Explicit day + month + year (e.g., "18 June 2027", "June 18, 2027").
+    day_first = re.findall(
+        rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({_MONTH_PATTERN})\s*,?\s*(\d{{4}})\b",
+        norm,
+    )
+    month_first = re.findall(
+        rf"\b({_MONTH_PATTERN})\s+(\d{{1,2}})(?:st|nd|rd|th)?\s*,?\s*(\d{{4}})\b",
+        norm,
+    )
+    if day_first or month_first:
+        parsed = []
+        for d, m_str, y in day_first:
+            try:
+                dt = date(int(y), _MONTH_NAMES[m_str], int(d))
+            except ValueError:
+                return None
+            if dt < today:
+                return False
+            parsed.append(dt)
+        for m_str, d, y in month_first:
+            try:
+                dt = date(int(y), _MONTH_NAMES[m_str], int(d))
+            except ValueError:
+                return None
+            if dt < today:
+                return False
+            parsed.append(dt)
+        return max(parsed) <= cutoff
+
+    # 3. Month + year (e.g., "by May 2027", "July 2027").
+    month_years = re.findall(rf"\b({_MONTH_PATTERN})\s*,?\s*(\d{{4}})\b", norm)
+    if month_years:
+        ranges = []
+        for m_str, y_str in month_years:
+            y = int(y_str)
+            m = _MONTH_NAMES[m_str]
+            start = date(y, m, 1)
+            end = date(y, m, calendar.monthrange(y, m)[1])
+            if end < today:
+                return False
+            ranges.append((start, end))
+        if any(start > cutoff for start, _ in ranges):
+            return False
+        if all(end <= cutoff for _, end in ranges):
+            return True
+        # Target month straddles the exact cutoff date -> ambiguous.
+        return None
+
+    return _NO_DATE_MATCH
+
+
+def is_timeline_within_6_months(value, reference_date=None):
+    """Return True if timeline is within 6 calendar months, False if beyond, None if unclear."""
     if value is None:
         return None
     norm = str(value).strip().lower()
@@ -464,21 +579,37 @@ def is_timeline_within_6_months(value):
     if re.search(r"(?:^|\b)6\s*\+\s*(?:months?|mos?)\b", norm):
         return False
 
+    today = reference_date if reference_date is not None else _today_ist()
+    cutoff = _add_calendar_months(today, 6)
+
     years = re.findall(r"(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", norm)
     if years:
         return max(float(y) for y in years) <= 0.5
 
     months = re.findall(r"(\d+(?:\.\d+)?)\s*(?:months?|mos?)\b", norm)
     if months:
-        return max(float(m) for m in months) <= 6.0
+        max_m = max(float(m) for m in months)
+        if max_m <= 0:
+            return None
+        return max_m <= 6.0
 
     weeks = re.findall(r"(\d+(?:\.\d+)?)\s*(?:weeks?|wks?)\b", norm)
     if weeks:
-        return max(float(w) for w in weeks) <= 26.0
+        max_w = max(float(w) for w in weeks)
+        if max_w < 0:
+            return None
+        return (today + timedelta(weeks=max_w)) <= cutoff
 
     days = re.findall(r"(\d+(?:\.\d+)?)\s*(?:days?)\b", norm)
     if days:
-        return max(float(d) for d in days) <= 180.0
+        max_d = max(float(d) for d in days)
+        if max_d < 0:
+            return None
+        return (today + timedelta(days=max_d)) <= cutoff
+
+    date_eval = _evaluate_target_dates(norm, today, cutoff)
+    if date_eval is not _NO_DATE_MATCH:
+        return date_eval
 
     if re.search(r"\bhalf\s+(?:a\s+)?year\b", norm):
         return True
