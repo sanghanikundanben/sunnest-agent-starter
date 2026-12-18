@@ -1,0 +1,8 @@
+[
+  {"slot_id": "S1", "datetime": "2026-12-21 10:00", "booked": false},
+  {"slot_id": "S2", "datetime": "2026-12-21 15:00", "booked": true},
+  {"slot_id": "S3", "datetime": "2026-12-22 11:00", "booked": false},
+  {"slot_id": "S4", "datetime": "2026-12-22 16:00", "booked": true},
+  {"slot_id": "S5", "datetime": "2026-12-23 10:00", "booked": false},
+  {"slot_id": "S6", "datetime": "2026-12-23 17:00", "booked": false}
+]
