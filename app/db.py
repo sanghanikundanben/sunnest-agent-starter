@@ -5,14 +5,26 @@ import os
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from app.config import DB_PATH, MIN_BILL, SERVICE_AREA
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:  # pragma: no cover - optional only if psycopg is unavailable
+    psycopg = None
+    dict_row = None
+
+import app.config as config
+from app.config import MIN_BILL, SERVICE_AREA
 
 logger = logging.getLogger("sunnest.db")
+
+DB_PATH = config.DB_PATH
+_INITIAL_DATABASE_URL = config.DATABASE_URL
+DATABASE_URL = _INITIAL_DATABASE_URL
 
 SLOTS_FILE = Path(__file__).resolve().parent.parent / "data" / "slots.json"
 PROCESSING_LEASE_SECONDS = float(os.getenv("PROCESSING_LEASE_SECONDS", "300"))
@@ -20,8 +32,125 @@ LEASE_RENEWAL_INTERVAL_SECONDS = float(
     os.getenv("LEASE_RENEWAL_INTERVAL_SECONDS", "30")
 )
 
+_INTEGRITY_ERRORS = (
+    (sqlite3.IntegrityError, psycopg.IntegrityError)
+    if psycopg is not None
+    else (sqlite3.IntegrityError,)
+)
+
+
+def _get_database_url():
+    if DATABASE_URL != _INITIAL_DATABASE_URL:
+        return (DATABASE_URL or "").strip()
+    return (config.DATABASE_URL or "").strip()
+
+
+def _is_postgres():
+    return bool(_get_database_url())
+
+
+def _translate_qmark_to_percent(sql):
+    """Translate '?' placeholders to '%s' outside SQL string literals, quoted identifiers, and comments."""
+    out = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = sql[i]
+                out.append(c)
+                if c == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        out.append("'")
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = sql[i]
+                out.append(c)
+                if c == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        out.append('"')
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                i += 1
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            end = sql.find("\n", i + 2)
+            if end == -1:
+                out.append(sql[i:])
+                break
+            out.append(sql[i : end + 1])
+            i = end + 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            end = sql.find("*/", i + 2)
+            if end == -1:
+                out.append(sql[i:])
+                break
+            out.append(sql[i : end + 2])
+            i = end + 2
+        elif ch == "?":
+            out.append("%s")
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+class _PgConnAdapter:
+    """Thin psycopg 3 connection adapter preserving execute() with '?' placeholders."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, sql, params=None):
+        pg_sql = _translate_qmark_to_percent(sql)
+        if params is None:
+            return self._conn.execute(pg_sql)
+        return self._conn.execute(pg_sql, params)
+
+    def transaction(self):
+        return self._conn.transaction()
+
+    def commit(self):
+        self._conn.commit()
+
+    def rollback(self):
+        self._conn.rollback()
+
+    def close(self):
+        self._conn.close()
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+
+def _savepoint(conn):
+    if _is_postgres():
+        return conn.transaction()
+    return nullcontext()
+
 
 def get_conn():
+    if _is_postgres():
+        if psycopg is None:
+            raise RuntimeError("psycopg is required when DATABASE_URL is configured")
+        conn = psycopg.connect(_get_database_url(), row_factory=dict_row, connect_timeout=10)
+        return _PgConnAdapter(conn)
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 10000")
@@ -30,6 +159,20 @@ def get_conn():
 
 @contextmanager
 def _tx(immediate=False):
+    if _is_postgres():
+        if psycopg is None:
+            raise RuntimeError("psycopg is required when DATABASE_URL is configured")
+        raw_conn = psycopg.connect(
+            _get_database_url(), row_factory=dict_row, connect_timeout=10
+        )
+        conn = _PgConnAdapter(raw_conn)
+        try:
+            with raw_conn.transaction():
+                yield conn
+        finally:
+            conn.close()
+        return
+
     conn = sqlite3.connect(DB_PATH, timeout=10, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 10000")
@@ -46,6 +189,65 @@ def _tx(immediate=False):
 
 
 def init_db(slots_file=None):
+    if _is_postgres():
+        with _tx(immediate=True) as conn:
+            for stmt in (
+                """
+                CREATE TABLE IF NOT EXISTS leads (
+                    phone TEXT PRIMARY KEY,
+                    name TEXT,
+                    city TEXT,
+                    roof_ownership TEXT,
+                    monthly_bill INTEGER,
+                    timeline TEXT,
+                    system_kw DOUBLE PRECISION,
+                    status TEXT DEFAULT 'new',
+                    visit_slot TEXT,
+                    updated_at TEXT
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+                    phone TEXT,
+                    role TEXT,
+                    content TEXT,
+                    created_at TEXT
+                )
+                """,
+                """
+                CREATE TABLE IF NOT EXISTS processed_messages (
+                    message_id TEXT PRIMARY KEY,
+                    phone TEXT NOT NULL,
+                    reply TEXT,
+                    lead_status TEXT,
+                    status TEXT NOT NULL DEFAULT 'processing',
+                    processing_token TEXT,
+                    lease_expires_at TEXT,
+                    created_at TEXT,
+                    updated_at TEXT
+                )
+                """,
+                "ALTER TABLE processed_messages ADD COLUMN IF NOT EXISTS processing_token TEXT",
+                "ALTER TABLE processed_messages ADD COLUMN IF NOT EXISTS lease_expires_at TEXT",
+                """
+                CREATE TABLE IF NOT EXISTS slots (
+                    slot_id TEXT PRIMARY KEY,
+                    datetime TEXT NOT NULL,
+                    booked INTEGER NOT NULL DEFAULT 0 CHECK (booked IN (0, 1)),
+                    booked_by TEXT,
+                    booked_at TEXT
+                )
+                """,
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_booked_by
+                    ON slots(booked_by) WHERE booked_by IS NOT NULL
+                """,
+            ):
+                conn.execute(stmt)
+        seed_slots(slots_file=slots_file)
+        return
+
     conn = get_conn()
     try:
         conn.execute("PRAGMA journal_mode = WAL")
@@ -113,22 +315,35 @@ def seed_slots(slots_file=None):
     if not path.exists():
         return
     slots_data = json.loads(path.read_text())
+    insert_sql = (
+        "INSERT INTO slots (slot_id, datetime, booked) VALUES (?, ?, ?) "
+        "ON CONFLICT (slot_id) DO NOTHING"
+        if _is_postgres()
+        else "INSERT OR IGNORE INTO slots (slot_id, datetime, booked) VALUES (?, ?, ?)"
+    )
     with _tx(immediate=True) as conn:
         for slot in slots_data:
             conn.execute(
-                "INSERT OR IGNORE INTO slots (slot_id, datetime, booked) VALUES (?, ?, ?)",
+                insert_sql,
                 (slot["slot_id"], slot["datetime"], 1 if slot.get("booked") else 0),
             )
 
 
 def _ensure_slots_initialized():
-    conn = get_conn()
-    try:
-        row = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='slots'"
-        ).fetchone()
-    finally:
-        conn.close()
+    if _is_postgres():
+        with _tx() as conn:
+            row = conn.execute(
+                "SELECT 1 AS ok FROM information_schema.tables "
+                "WHERE table_schema = current_schema() AND table_name = 'slots'"
+            ).fetchone()
+    else:
+        conn = get_conn()
+        try:
+            row = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='slots'"
+            ).fetchone()
+        finally:
+            conn.close()
     if row is None:
         init_db()
 
@@ -174,30 +389,50 @@ def get_processed_message(message_id):
         return dict(row) if row else None
 
 
+def _select_processed_message_for_update(conn, message_id):
+    lock_clause = " FOR UPDATE" if _is_postgres() else ""
+    return conn.execute(
+        "SELECT message_id, phone, reply, lead_status, status, "
+        "processing_token, lease_expires_at, created_at, updated_at "
+        f"FROM processed_messages WHERE message_id = ?{lock_clause}",
+        (message_id,),
+    ).fetchone()
+
+
 def claim_message(message_id, phone, lease_seconds=None):
     """Atomically claim a message_id with a fenced processing lease."""
     lease_secs = PROCESSING_LEASE_SECONDS if lease_seconds is None else lease_seconds
     current_time = _utc_now()
     timestamp = current_time.isoformat()
     lease_expires_at = (current_time + timedelta(seconds=lease_secs)).isoformat()
+    use_pg = _is_postgres()
 
     with _tx(immediate=True) as conn:
-        row = conn.execute(
-            "SELECT message_id, phone, reply, lead_status, status, "
-            "processing_token, lease_expires_at, created_at, updated_at "
-            "FROM processed_messages WHERE message_id = ?",
-            (message_id,),
-        ).fetchone()
+        row = _select_processed_message_for_update(conn, message_id)
 
         if row is None:
             token = uuid.uuid4().hex
-            conn.execute(
-                "INSERT INTO processed_messages "
-                "(message_id, phone, status, processing_token, lease_expires_at, created_at, updated_at) "
-                "VALUES (?, ?, 'processing', ?, ?, ?, ?)",
-                (message_id, phone, token, lease_expires_at, timestamp, timestamp),
-            )
-            return {"action": "process", "processing_token": token}
+            if use_pg:
+                cur = conn.execute(
+                    "INSERT INTO processed_messages "
+                    "(message_id, phone, status, processing_token, lease_expires_at, created_at, updated_at) "
+                    "VALUES (?, ?, 'processing', ?, ?, ?, ?) "
+                    "ON CONFLICT (message_id) DO NOTHING",
+                    (message_id, phone, token, lease_expires_at, timestamp, timestamp),
+                )
+                if cur.rowcount == 1:
+                    return {"action": "process", "processing_token": token}
+                row = _select_processed_message_for_update(conn, message_id)
+                if row is None:
+                    return {"action": "in_progress"}
+            else:
+                conn.execute(
+                    "INSERT INTO processed_messages "
+                    "(message_id, phone, status, processing_token, lease_expires_at, created_at, updated_at) "
+                    "VALUES (?, ?, 'processing', ?, ?, ?, ?)",
+                    (message_id, phone, token, lease_expires_at, timestamp, timestamp),
+                )
+                return {"action": "process", "processing_token": token}
 
         if row["status"] == "completed":
             return {
@@ -307,15 +542,32 @@ def get_existing_lead(phone):
         return dict(row) if row else None
 
 
+def _insert_ignore_lead(conn, phone, timestamp):
+    if _is_postgres():
+        conn.execute(
+            "INSERT INTO leads (phone, status, updated_at) VALUES (?, 'new', ?) "
+            "ON CONFLICT (phone) DO NOTHING",
+            (phone, timestamp),
+        )
+    else:
+        conn.execute(
+            "INSERT OR IGNORE INTO leads (phone, status, updated_at) VALUES (?, 'new', ?)",
+            (phone, timestamp),
+        )
+
+
 def get_lead(phone):
+    use_pg = _is_postgres()
+    lock_clause = " FOR UPDATE" if use_pg else ""
     with _tx(immediate=True) as conn:
-        row = conn.execute("SELECT * FROM leads WHERE phone = ?", (phone,)).fetchone()
+        row = conn.execute(
+            f"SELECT * FROM leads WHERE phone = ?{lock_clause}", (phone,)
+        ).fetchone()
         if row is None:
-            conn.execute(
-                "INSERT OR IGNORE INTO leads (phone, status, updated_at) VALUES (?, 'new', ?)",
-                (phone, now()),
-            )
-            row = conn.execute("SELECT * FROM leads WHERE phone = ?", (phone,)).fetchone()
+            _insert_ignore_lead(conn, phone, now())
+            row = conn.execute(
+                f"SELECT * FROM leads WHERE phone = ?{lock_clause}", (phone,)
+            ).fetchone()
         return dict(row)
 
 
@@ -340,10 +592,7 @@ def update_lead(phone, **fields):
     clean["updated_at"] = timestamp
     cols = ", ".join(f"{k} = ?" for k in clean)
     with _tx(immediate=True) as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO leads (phone, status, updated_at) VALUES (?, 'new', ?)",
-            (phone, timestamp),
-        )
+        _insert_ignore_lead(conn, phone, timestamp)
         conn.execute(f"UPDATE leads SET {cols} WHERE phone = ?", (*clean.values(), phone))
 
 
@@ -647,9 +896,10 @@ def book_slot(phone, slot_id):
     """Atomically validate eligibility and book a slot inside a single transaction."""
     _ensure_slots_initialized()
     timestamp = now()
+    lock_clause = " FOR UPDATE" if _is_postgres() else ""
     with _tx(immediate=True) as conn:
         lead_row = conn.execute(
-            "SELECT * FROM leads WHERE phone = ?", (phone,)
+            f"SELECT * FROM leads WHERE phone = ?{lock_clause}", (phone,)
         ).fetchone()
         if lead_row is None:
             return {"ok": False, "reason": "lead not found"}
@@ -659,7 +909,8 @@ def book_slot(phone, slot_id):
             return {"ok": False, "reason": ineligible_reason}
 
         slot_row = conn.execute(
-            "SELECT slot_id, datetime, booked, booked_by FROM slots WHERE slot_id = ?",
+            "SELECT slot_id, datetime, booked, booked_by "
+            f"FROM slots WHERE slot_id = ?{lock_clause}",
             (slot_id,),
         ).fetchone()
         if slot_row is None:
@@ -668,12 +919,13 @@ def book_slot(phone, slot_id):
             return {"ok": False, "reason": "slot already booked"}
 
         try:
-            cur = conn.execute(
-                "UPDATE slots SET booked = 1, booked_by = ?, booked_at = ? "
-                "WHERE slot_id = ? AND booked = 0",
-                (phone, timestamp, slot_id),
-            )
-        except sqlite3.IntegrityError:
+            with _savepoint(conn):
+                cur = conn.execute(
+                    "UPDATE slots SET booked = 1, booked_by = ?, booked_at = ? "
+                    "WHERE slot_id = ? AND booked = 0",
+                    (phone, timestamp, slot_id),
+                )
+        except _INTEGRITY_ERRORS:
             return {"ok": False, "reason": "lead already has a booked site visit"}
 
         if cur.rowcount != 1:
