@@ -1,11 +1,21 @@
 import json
+import logging
+import os
 import sqlite3
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
-from app.config import DB_PATH
+from app.config import DB_PATH, MIN_BILL, SERVICE_AREA
 
-PROCESSING_TIMEOUT_SECONDS = 120
+logger = logging.getLogger("sunnest.db")
+
+SLOTS_FILE = Path(__file__).resolve().parent.parent / "data" / "slots.json"
+PROCESSING_LEASE_SECONDS = float(os.getenv("PROCESSING_LEASE_SECONDS", "300"))
+LEASE_RENEWAL_INTERVAL_SECONDS = float(
+    os.getenv("LEASE_RENEWAL_INTERVAL_SECONDS", "30")
+)
 
 
 def get_conn():
@@ -32,7 +42,7 @@ def _tx(immediate=False):
         conn.close()
 
 
-def init_db():
+def init_db(slots_file=None):
     conn = get_conn()
     try:
         conn.execute("PRAGMA journal_mode = WAL")
@@ -63,60 +73,128 @@ def init_db():
                 reply TEXT,
                 lead_status TEXT,
                 status TEXT NOT NULL DEFAULT 'processing',
+                processing_token TEXT,
+                lease_expires_at TEXT,
                 created_at TEXT,
                 updated_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS slots (
+                slot_id TEXT PRIMARY KEY,
+                datetime TEXT NOT NULL,
+                booked INTEGER NOT NULL DEFAULT 0 CHECK (booked IN (0, 1)),
+                booked_by TEXT,
+                booked_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_slots_booked_by
+                ON slots(booked_by) WHERE booked_by IS NOT NULL;
             """
         )
+        # Migrate pre-existing processed_messages tables lacking lease columns.
+        cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(processed_messages)").fetchall()
+        }
+        if "processing_token" not in cols:
+            conn.execute("ALTER TABLE processed_messages ADD COLUMN processing_token TEXT")
+        if "lease_expires_at" not in cols:
+            conn.execute("ALTER TABLE processed_messages ADD COLUMN lease_expires_at TEXT")
     finally:
         conn.close()
 
+    seed_slots(slots_file=slots_file)
+
+
+def seed_slots(slots_file=None):
+    """Seed slots from JSON without overwriting existing slot rows or bookings."""
+    path = Path(slots_file) if slots_file is not None else SLOTS_FILE
+    if not path.exists():
+        return
+    slots_data = json.loads(path.read_text())
+    with _tx(immediate=True) as conn:
+        for slot in slots_data:
+            conn.execute(
+                "INSERT OR IGNORE INTO slots (slot_id, datetime, booked) VALUES (?, ?, ?)",
+                (slot["slot_id"], slot["datetime"], 1 if slot.get("booked") else 0),
+            )
+
+
+def _ensure_slots_initialized():
+    conn = get_conn()
+    try:
+        row = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='slots'"
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        init_db()
+
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
 
 def now():
-    return datetime.now(timezone.utc).isoformat()
+    return _utc_now().isoformat()
 
 
-def _is_stale_processing(row, stale_after_seconds):
-    ts_str = row["updated_at"] or row["created_at"]
+def _parse_utc(ts_str):
     if not ts_str:
-        return True
+        return None
     try:
         ts = datetime.fromisoformat(ts_str)
     except ValueError:
-        return True
+        return None
     if ts.tzinfo is None:
         ts = ts.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) - ts >= timedelta(seconds=stale_after_seconds)
+    return ts
+
+
+def _is_lease_expired(row, current_time, lease_seconds):
+    expires_at = _parse_utc(row["lease_expires_at"])
+    if expires_at is not None:
+        return current_time >= expires_at
+    fallback_ts = _parse_utc(row["updated_at"] or row["created_at"])
+    if fallback_ts is None:
+        return True
+    return current_time - fallback_ts >= timedelta(seconds=lease_seconds)
 
 
 def get_processed_message(message_id):
     with _tx() as conn:
         row = conn.execute(
-            "SELECT message_id, phone, reply, lead_status, status, created_at, updated_at "
+            "SELECT message_id, phone, reply, lead_status, status, "
+            "processing_token, lease_expires_at, created_at, updated_at "
             "FROM processed_messages WHERE message_id = ?",
             (message_id,),
         ).fetchone()
         return dict(row) if row else None
 
 
-def claim_message(message_id, phone, stale_after_seconds=PROCESSING_TIMEOUT_SECONDS):
-    """Atomically claim a message_id for processing or return existing state."""
-    timestamp = now()
+def claim_message(message_id, phone, lease_seconds=None):
+    """Atomically claim a message_id with a fenced processing lease."""
+    lease_secs = PROCESSING_LEASE_SECONDS if lease_seconds is None else lease_seconds
+    current_time = _utc_now()
+    timestamp = current_time.isoformat()
+    lease_expires_at = (current_time + timedelta(seconds=lease_secs)).isoformat()
+
     with _tx(immediate=True) as conn:
         row = conn.execute(
-            "SELECT message_id, phone, reply, lead_status, status, created_at, updated_at "
+            "SELECT message_id, phone, reply, lead_status, status, "
+            "processing_token, lease_expires_at, created_at, updated_at "
             "FROM processed_messages WHERE message_id = ?",
             (message_id,),
         ).fetchone()
 
         if row is None:
+            token = uuid.uuid4().hex
             conn.execute(
                 "INSERT INTO processed_messages "
-                "(message_id, phone, status, created_at, updated_at) "
-                "VALUES (?, ?, 'processing', ?, ?)",
-                (message_id, phone, timestamp, timestamp),
+                "(message_id, phone, status, processing_token, lease_expires_at, created_at, updated_at) "
+                "VALUES (?, ?, 'processing', ?, ?, ?, ?)",
+                (message_id, phone, token, lease_expires_at, timestamp, timestamp),
             )
-            return {"action": "process"}
+            return {"action": "process", "processing_token": token}
 
         if row["status"] == "completed":
             return {
@@ -127,39 +205,89 @@ def claim_message(message_id, phone, stale_after_seconds=PROCESSING_TIMEOUT_SECO
 
         if row["status"] == "failed" or (
             row["status"] == "processing"
-            and _is_stale_processing(row, stale_after_seconds)
+            and _is_lease_expired(row, current_time, lease_secs)
         ):
+            token = uuid.uuid4().hex
             conn.execute(
                 "UPDATE processed_messages "
-                "SET phone = ?, reply = NULL, lead_status = NULL, status = 'processing', updated_at = ? "
+                "SET phone = ?, reply = NULL, lead_status = NULL, status = 'processing', "
+                "processing_token = ?, lease_expires_at = ?, updated_at = ? "
                 "WHERE message_id = ?",
-                (phone, timestamp, message_id),
+                (phone, token, lease_expires_at, timestamp, message_id),
             )
-            return {"action": "process"}
+            return {"action": "process", "processing_token": token}
 
         return {"action": "in_progress"}
 
 
-def complete_message(message_id, reply, lead_status):
-    """Save the final reply and lead status once processing succeeds."""
+def renew_message_lease(message_id, processing_token, lease_seconds=None):
+    """Extend the lease for an active processing attempt owned by processing_token."""
+    if not processing_token:
+        return False
+    lease_secs = PROCESSING_LEASE_SECONDS if lease_seconds is None else lease_seconds
+    current_time = _utc_now()
+    timestamp = current_time.isoformat()
+    lease_expires_at = (current_time + timedelta(seconds=lease_secs)).isoformat()
+
     with _tx(immediate=True) as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE processed_messages "
-            "SET reply = ?, lead_status = ?, status = 'completed', updated_at = ? "
-            "WHERE message_id = ?",
-            (reply, lead_status, now(), message_id),
+            "SET lease_expires_at = ?, updated_at = ? "
+            "WHERE message_id = ? AND status = 'processing' AND processing_token = ?",
+            (lease_expires_at, timestamp, message_id, processing_token),
         )
+        return cur.rowcount == 1
 
 
-def mark_message_failed(message_id):
-    """Mark a failed attempt so it is not stuck in processing and can be retried."""
+def complete_message(message_id, reply, lead_status, processing_token):
+    """Save the final reply and lead status only if owned by processing_token."""
+    if not processing_token:
+        raise ValueError("processing_token is required to complete a message")
     with _tx(immediate=True) as conn:
-        conn.execute(
+        cur = conn.execute(
             "UPDATE processed_messages "
-            "SET status = 'failed', updated_at = ? "
-            "WHERE message_id = ? AND status = 'processing'",
-            (now(), message_id),
+            "SET reply = ?, lead_status = ?, status = 'completed', "
+            "processing_token = NULL, lease_expires_at = NULL, updated_at = ? "
+            "WHERE message_id = ? AND status = 'processing' AND processing_token = ?",
+            (reply, lead_status, now(), message_id, processing_token),
         )
+        if cur.rowcount == 1:
+            return True
+        row = conn.execute(
+            "SELECT status, processing_token FROM processed_messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        logger.warning(
+            "complete_message rejected for message_id=%s (current_state=%s)",
+            message_id,
+            dict(row) if row else None,
+        )
+        return False
+
+
+def mark_message_failed(message_id, processing_token):
+    """Mark a failed attempt only if still owned by processing_token."""
+    if not processing_token:
+        raise ValueError("processing_token is required to mark a message failed")
+    with _tx(immediate=True) as conn:
+        cur = conn.execute(
+            "UPDATE processed_messages "
+            "SET status = 'failed', processing_token = NULL, lease_expires_at = NULL, updated_at = ? "
+            "WHERE message_id = ? AND status = 'processing' AND processing_token = ?",
+            (now(), message_id, processing_token),
+        )
+        if cur.rowcount == 1:
+            return True
+        row = conn.execute(
+            "SELECT status, processing_token FROM processed_messages WHERE message_id = ?",
+            (message_id,),
+        ).fetchone()
+        logger.warning(
+            "mark_message_failed skipped for message_id=%s (current_state=%s)",
+            message_id,
+            dict(row) if row else None,
+        )
+        return False
 
 
 def get_lead_status(phone):
@@ -209,3 +337,94 @@ def get_history(phone):
             "SELECT role, content FROM messages WHERE phone = ? ORDER BY id", (phone,)
         ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in rows]
+
+
+def list_slots():
+    _ensure_slots_initialized()
+    with _tx() as conn:
+        rows = conn.execute(
+            "SELECT slot_id, datetime, booked, booked_by, booked_at "
+            "FROM slots ORDER BY datetime, slot_id"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_slot(slot_id):
+    _ensure_slots_initialized()
+    with _tx() as conn:
+        row = conn.execute(
+            "SELECT slot_id, datetime, booked, booked_by, booked_at "
+            "FROM slots WHERE slot_id = ?",
+            (slot_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def _check_booking_eligibility(lead):
+    if lead.get("status") == "booked" or lead.get("visit_slot"):
+        return "lead already has a booked site visit"
+    if lead.get("status") != "qualified":
+        return "lead is not qualified"
+    city = lead.get("city")
+    if city and city.strip().lower() not in SERVICE_AREA:
+        return "lead city is outside service area"
+    roof = lead.get("roof_ownership")
+    if roof and roof.strip().lower() in ("rented", "rent", "no"):
+        return "lead does not own the roof"
+    bill = lead.get("monthly_bill")
+    if bill is not None and bill < MIN_BILL:
+        return "lead monthly bill is below minimum"
+    return None
+
+
+def book_slot(phone, slot_id):
+    """Atomically validate eligibility and book a slot inside a single transaction."""
+    _ensure_slots_initialized()
+    timestamp = now()
+    with _tx(immediate=True) as conn:
+        lead_row = conn.execute(
+            "SELECT * FROM leads WHERE phone = ?", (phone,)
+        ).fetchone()
+        if lead_row is None:
+            return {"ok": False, "reason": "lead not found"}
+
+        ineligible_reason = _check_booking_eligibility(dict(lead_row))
+        if ineligible_reason is not None:
+            return {"ok": False, "reason": ineligible_reason}
+
+        slot_row = conn.execute(
+            "SELECT slot_id, datetime, booked, booked_by FROM slots WHERE slot_id = ?",
+            (slot_id,),
+        ).fetchone()
+        if slot_row is None:
+            return {"ok": False, "reason": "unknown slot"}
+        if slot_row["booked"]:
+            return {"ok": False, "reason": "slot already booked"}
+
+        try:
+            cur = conn.execute(
+                "UPDATE slots SET booked = 1, booked_by = ?, booked_at = ? "
+                "WHERE slot_id = ? AND booked = 0",
+                (phone, timestamp, slot_id),
+            )
+        except sqlite3.IntegrityError:
+            return {"ok": False, "reason": "lead already has a booked site visit"}
+
+        if cur.rowcount != 1:
+            return {"ok": False, "reason": "slot already booked"}
+
+        conn.execute(
+            "UPDATE leads SET visit_slot = ?, status = 'booked', updated_at = ? "
+            "WHERE phone = ?",
+            (slot_id, timestamp, phone),
+        )
+        return {
+            "ok": True,
+            "slot": {
+                "slot_id": slot_row["slot_id"],
+                "datetime": slot_row["datetime"],
+                "booked": 1,
+                "booked_by": phone,
+                "booked_at": timestamp,
+            },
+        }

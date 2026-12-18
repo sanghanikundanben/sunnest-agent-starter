@@ -1,16 +1,11 @@
-import json
 import re
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from app import db
 from app.config import MIN_BILL, SERVICE_AREA
 
-IST = timezone(timedelta(hours=5, minutes=30))
-SLOTS_FILE = Path(__file__).resolve().parent.parent / "data" / "slots.json"
-
-# Loaded once at startup.
-SLOTS = json.loads(SLOTS_FILE.read_text())
+IST = ZoneInfo("Asia/Kolkata")
 
 
 def parse_bill(text):
@@ -38,31 +33,39 @@ def estimate_system(monthly_bill):
     }
 
 
+def _now_ist():
+    return datetime.now(IST)
+
+
+def _parse_slot_datetime(dt_str):
+    # Slot datetimes in data/slots.json are already in Asia/Kolkata (IST).
+    return datetime.strptime(dt_str, "%Y-%m-%d %H:%M").replace(tzinfo=IST)
+
+
 def format_slot(slot):
-    dt = datetime.strptime(slot["datetime"], "%Y-%m-%d %H:%M")
-    local = dt.replace(tzinfo=timezone.utc).astimezone(IST)
+    local = _parse_slot_datetime(slot["datetime"])
     return local.strftime("%A %d %B, %I:%M %p")
 
 
 def get_available_slots():
-    now = datetime.utcnow()
+    now_ist = _now_ist()
     out = []
-    for s in SLOTS:
-        dt = datetime.strptime(s["datetime"], "%Y-%m-%d %H:%M")
-        if not s["booked"] and dt > now:
+    for s in db.list_slots():
+        dt = _parse_slot_datetime(s["datetime"])
+        if not s["booked"] and dt > now_ist:
             out.append({"slot_id": s["slot_id"], "when": format_slot(s)})
     return {"slots": out}
 
 
 def book_site_visit(phone, slot_id):
-    for s in SLOTS:
-        if s["slot_id"] == slot_id:
-            if s["booked"]:
-                return {"ok": False, "reason": "slot already booked"}
-            s["booked"] = True
-            db.update_lead(phone, visit_slot=slot_id, status="booked")
-            return {"ok": True, "slot_id": slot_id, "when": format_slot(s)}
-    return {"ok": False, "reason": "unknown slot"}
+    result = db.book_slot(phone, slot_id)
+    if not result["ok"]:
+        return result
+    return {
+        "ok": True,
+        "slot_id": slot_id,
+        "when": format_slot(result["slot"]),
+    }
 
 
 def save_lead_details(phone, name=None, city=None, roof_ownership=None, monthly_bill=None, timeline=None):

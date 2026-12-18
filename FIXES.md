@@ -3,48 +3,103 @@
 ## 1. Duplicate WhatsApp Message Processing & Non-Persistent Idempotency
 
 ### Root Cause
-- Previously, `app/main.py` (line 11) tracked seen `message_id` values in an in-memory Python `set()` (`_seen_message_ids = set()`).
-- Because it lived in memory per worker process:
-  1. Server restarts or multi-worker deployments (e.g., `Dockerfile` `--workers 2`) did not share `_seen_message_ids`, causing the same `message_id` to be processed multiple times.
-  2. `_seen_message_ids.add(msg.message_id)` ran *after* `agent.respond(...)` (previously line 41 of `app/main.py`), leaving a race window for concurrent duplicate requests and marking failed requests as seen.
-  3. Duplicate hits on the same worker returned `{"reply": None, "duplicate": True}` (previously line 34 of `app/main.py`), violating the API contract `{"reply", "lead_status"}` instead of returning the original saved reply and lead status.
+1. **In-memory deduplication:** Initially, `app/main.py` tracked seen `message_id` values in an in-memory Python `set()` (`_seen_message_ids`), which did not survive restarts or share state across multiple workers, returned `{"reply": None, "duplicate": True}` instead of the saved reply and `lead_status`, and added `message_id` after `agent.respond()` finished (leaving a concurrency race window).
+2. **Unsafe fixed 120s timeout recovery:** Using a fixed `PROCESSING_TIMEOUT_SECONDS = 120` without lease renewal or ownership fencing meant a slow AI request taking longer than 120 seconds could be reclaimed by a second request while the first worker was still running—allowing concurrent duplicate execution and letting the older worker overwrite a newer worker's state.
+3. **Unfenced state transitions & unguarded failure cleanup:** `complete_message` and `mark_message_failed` updated rows by `message_id` without checking an attempt-specific fencing token (`processing_token`), and the exception handler in `app/main.py` did not guard against secondary database failures when calling `mark_message_failed` or `get_lead_status`.
 
 ### Original Behavior & Reproduction
-- Sending `POST /webhook/message` with a `message_id` returned `{"reply": "...", "lead_status": "..."}`.
-- Sending the same `message_id` again to the same worker returned `{"reply": null, "duplicate": true}`.
-- After a process restart (or on another worker), sending the same `message_id` invoked `agent.respond` again and produced a second reply.
-- Automated reproduction: in `tests/test_webhook.py`, `test_duplicate_message_returns_original_reply_and_status`, `test_duplicate_request_does_not_call_agent_again`, `test_duplicate_tracking_survives_restart_and_db_reinit`, and `test_concurrent_same_message_id_processed_once` assert the required contract, persistence across restarts, and single execution under concurrency.
+- Sending the same `message_id` to `POST /webhook/message` returned `{"reply": null, "duplicate": true}` on the same worker and re-ran `agent.respond` after restarts or across workers.
+- A slow request taking longer than a fixed timeout without active lease renewal could be reclaimed mid-flight, and an un-fenced stale worker could overwrite a newer worker's result.
+- Automated reproduction: in `tests/test_webhook.py`, `test_active_processing_after_120s_not_reclaimed`, `test_slow_ai_response_renews_lease_and_blocks_duplicate`, `test_stale_worker_cannot_overwrite_or_fail_newer_attempt`, `test_slow_stale_webhook_does_not_overwrite_newer_worker`, and `test_db_failure_during_mark_message_failed_logs_both_and_returns_500`.
 
 ### Files Modified
 - `app/db.py`
 - `app/main.py`
-- `tests/test_webhook.py` (new)
-- `FIXES.md` (new)
+- `tests/test_webhook.py`
+- `FIXES.md`
 
 ### Technical Solution
-- **Persistent SQLite table (`app/db.py`, `init_db`, lines 35–72):** Added the `processed_messages` table with `message_id TEXT PRIMARY KEY`, `phone`, `reply`, `lead_status`, `status` (`'processing' | 'completed' | 'failed'`), `created_at`, and `updated_at`, and enabled SQLite WAL mode (`PRAGMA journal_mode = WAL`) and `PRAGMA busy_timeout = 10000`.
-- **Atomic claim without holding locks across LLM calls (`app/db.py`, `_tx` lines 19–32, `claim_message` lines 102–140):**
-  - `claim_message` uses a short `BEGIN IMMEDIATE` transaction to atomically check and insert/update `processed_messages`, then commits and closes the connection before `agent.respond` runs.
-  - New `message_id` values are inserted with `status = 'processing'`.
-  - Already `'completed'` rows return `{"action": "duplicate", "reply": ..., "lead_status": ...}` without invoking `agent.respond`.
-  - Rows actively in `'processing'` return `{"action": "in_progress"}` so `POST /webhook/message` returns HTTP `503` with `{"reply": ..., "lead_status": ...}` instead of running the AI agent a second time.
-  - Rows in `'failed'` state or stale `'processing'` rows older than `PROCESSING_TIMEOUT_SECONDS` (`120` seconds) can be atomically reclaimed so messages are never permanently stuck.
-- **Completion & failure state transitions (`app/db.py`, `complete_message` lines 143–151, `mark_message_failed` lines 154–162, `get_lead_status` lines 165–169):**
-  - Successful processing in `app/main.py` (lines 48–50) saves the final `reply` and `lead["status"]` via `db.complete_message` and returns `{"reply": reply, "lead_status": lead["status"]}`.
-  - Exceptions during processing in `app/main.py` (lines 51–61) log the exception, mark the message `'failed'` via `db.mark_message_failed`, and return HTTP `500` with `{"reply": ..., "lead_status": ...}` so the message is neither marked `'completed'` nor left stuck in `'processing'`.
+- **Persistent fenced lease schema (`app/db.py`, `init_db`, lines 43–91):**
+  - Added `processed_messages` with `message_id TEXT PRIMARY KEY`, `phone`, `reply`, `lead_status`, `status` (`'processing' | 'completed' | 'failed'`), `processing_token`, `lease_expires_at`, `created_at`, and `updated_at` (plus `ALTER TABLE` migration for existing DBs lacking the lease columns).
+  - Enabled SQLite WAL mode (`PRAGMA journal_mode = WAL`) and `PRAGMA busy_timeout = 10000`.
+- **Atomic claim & renewable lease (`app/db.py`, `claim_message` lines 135–181, `renew_message_lease` lines 184–200; `app/main.py`, `_LeaseRenewer` lines 15–57):**
+  - `claim_message` uses a short `BEGIN IMMEDIATE` transaction (committed and closed before calling `agent.respond`) to generate a unique `processing_token` (`uuid.uuid4().hex`) and set `lease_expires_at` using `PROCESSING_LEASE_SECONDS` (default `300` seconds, configurable via env).
+  - Active `'processing'` rows with `lease_expires_at > now` return `{"action": "in_progress"}` so `POST /webhook/message` responds with HTTP `503` and `{"reply", "lead_status"}`.
+  - While `agent.respond` executes, `_LeaseRenewer` periodically renews `lease_expires_at` on a daemon thread (`LEASE_RENEWAL_INTERVAL_SECONDS`, default `30` seconds) so slow active requests (>120s) are never reclaimed prematurely, while abandoned records from crashed workers expire safely once renewal stops.
+- **Token-fenced state transitions (`app/db.py`, `complete_message` lines 203–226, `mark_message_failed` lines 229–250):**
+  - `complete_message` and `mark_message_failed` require `processing_token` and update `WHERE message_id = ? AND status = 'processing' AND processing_token = ?`, checking `cur.rowcount == 1`.
+  - If ownership was lost (`False`), `app/main.py` (lines 111–125) refuses to overwrite the newer state, logs a warning, and returns either the newer worker's completed result or HTTP `409` with `{"reply", "lead_status"}`.
+- **Resilient exception handling (`app/main.py`, `_safe_lead_status` lines 77–85, `webhook` lines 126–141):**
+  - Logs the primary processing exception with traceback, guards `db.mark_message_failed(...)` and `db.get_lead_status(...)` in separate `try/except` blocks so secondary database errors are logged without hiding the original exception, and returns HTTP `500` preserving `{"reply", "lead_status"}`.
 
 ### Regression Tests Added (`tests/test_webhook.py`)
-Using a temporary SQLite database and mocked `agent.respond` via FastAPI `TestClient`:
-1. `test_first_message_processed_and_saved` — verifies first delivery processes, returns `{"reply", "lead_status"}`, and persists `'completed'` state.
-2. `test_duplicate_message_returns_original_reply_and_status` — verifies duplicate `message_id` returns the original saved `reply` and `lead_status` without `"duplicate": true`.
-3. `test_duplicate_request_does_not_call_agent_again` — verifies `agent.respond` is only invoked once across repeated deliveries.
-4. `test_duplicate_tracking_survives_restart_and_db_reinit` — verifies deduplication survives `db.init_db()` and new `TestClient(app)` instances.
-5. `test_concurrent_same_message_id_processed_once` — verifies two simultaneous requests with the same `message_id` only call `agent.respond` once (one returns `200`, the concurrent one returns `503`, and subsequent retries return the saved `200` response).
-6. `test_different_message_ids_processed_independently` — verifies distinct `message_id` values process normally.
-7. `test_failed_processing_is_not_marked_completed_and_can_retry` — verifies failed processing sets `status = 'failed'` and succeeds on retry.
-8. `test_existing_endpoints_and_response_contract` — verifies `/health`, `/webhook/message`, `/leads`, and `/leads/{phone}` maintain their contract.
-9. `test_stale_processing_message_is_reclaimed` — verifies stale `'processing'` records older than `PROCESSING_TIMEOUT_SECONDS` are reclaimed on retry.
+Using temporary SQLite databases and mocked `agent.respond` via FastAPI `TestClient`:
+1. `test_first_message_processed_and_saved`
+2. `test_duplicate_message_returns_original_reply_and_status`
+3. `test_duplicate_request_does_not_call_agent_again`
+4. `test_duplicate_tracking_survives_restart_and_db_reinit`
+5. `test_concurrent_same_message_id_processed_once`
+6. `test_different_message_ids_processed_independently`
+7. `test_failed_processing_is_not_marked_completed_and_can_retry`
+8. `test_existing_endpoints_and_response_contract`
+9. `test_expired_lease_processing_message_is_reclaimed`
+10. `test_active_processing_after_120s_not_reclaimed`
+11. `test_slow_ai_response_renews_lease_and_blocks_duplicate`
+12. `test_stale_worker_cannot_overwrite_or_fail_newer_attempt`
+13. `test_slow_stale_webhook_does_not_overwrite_newer_worker`
+14. `test_db_failure_during_mark_message_failed_logs_both_and_returns_500`
 
 ### Test Results
 Ran `venv/bin/python -m pytest -v`:
-- `13 passed` (`4` in `tests/test_tools.py`, `9` in `tests/test_webhook.py`).
+- `18 passed` (`4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).
+
+---
+
+## 2. Non-Persistent Site Visit Bookings, Double-Booking Race, Missing Eligibility Checks & IST Offset Bug
+
+### Root Cause
+1. **In-memory slot state & double bookings:** Previously, `app/tools.py` loaded `SLOTS` into a per-process in-memory list (`SLOTS = json.loads(SLOTS_FILE.read_text())`) at startup and `book_site_visit` only mutated `s["booked"] = True` in memory. Bookings vanished on restart, and concurrent requests or multiple workers (`--workers 2`) could both book the same slot.
+2. **Missing Python-side booking eligibility validation:** `book_site_visit` did not check whether the lead existed, whether the lead was `qualified` under the business rules, or whether the customer already had a booked visit.
+3. **UTC vs IST timezone bugs:** `format_slot` in `app/tools.py` treated naive IST slot times from `data/slots.json` as UTC (`dt.replace(tzinfo=timezone.utc).astimezone(IST)`), shifting `10:00 AM` to `03:30 PM`, and `get_available_slots` compared naive IST slot times against deprecated `datetime.utcnow()`.
+
+### Original Behavior & Reproduction
+- Booking slot `S1` returned `"Monday 21 December, 03:30 PM"` instead of `"Monday 21 December, 10:00 AM"`.
+- Re-initializing/restarting the app reset `S1` back to unbooked in `get_available_slots()`.
+- Two concurrent calls to `book_site_visit` or calls from an unqualified/unknown lead could succeed without DB locking or Python validation.
+- Automated reproduction: `tests/test_booking.py` covers all 10 scenarios (`test_book_slot_successfully`, `test_booking_persists_across_restart_and_db_reinit`, `test_existing_bookings_not_overwritten_during_init_db`, `test_concurrent_double_booking_allows_only_one_customer`, `test_booked_slot_is_not_returned_as_available`, `test_unqualified_and_already_booked_leads_cannot_book`, `test_invalid_slot_id_rejected_safely`, `test_ist_slot_formatting_shows_exact_ist_time`, `test_past_slots_excluded_using_ist_clock`, `test_webhook_booking_persists_across_restart_without_real_llm`).
+
+### Files Modified
+- `app/db.py`
+- `app/tools.py`
+- `tests/test_booking.py` (new)
+- `FIXES.md`
+
+### Technical Solution
+- **Persistent SQLite `slots` table & safe seeding (`app/db.py`, `init_db` lines 45–104, `seed_slots` lines 107–118, `_ensure_slots_initialized` lines 121–130):**
+  - Added `slots` (`slot_id TEXT PRIMARY KEY`, `datetime TEXT NOT NULL`, `booked INTEGER NOT NULL DEFAULT 0 CHECK (booked IN (0, 1))`, `booked_by TEXT`, `booked_at TEXT`) plus unique partial index `idx_slots_booked_by` on `booked_by WHERE booked_by IS NOT NULL`.
+  - `seed_slots()` seeds from `data/slots.json` using `INSERT OR IGNORE`, ensuring restarts or re-initialization never overwrite existing bookings.
+- **Atomic booking & Python eligibility validation (`app/db.py`, `_check_booking_eligibility` lines 363–377, `book_slot` lines 380–430; `app/tools.py`, `book_site_visit` lines 60–68):**
+  - Removed the in-memory `SLOTS` list from `app/tools.py`.
+  - `db.book_slot()` runs a short `BEGIN IMMEDIATE` transaction that verifies: (1) lead exists, (2) lead is not already booked, (3) lead `status == "qualified"` with no violating `city`, `roof_ownership`, or `monthly_bill` values, and (4) the requested `slot_id` exists and has `booked = 0`.
+  - Executes `UPDATE slots SET booked = 1, booked_by = ?, booked_at = ? WHERE slot_id = ? AND booked = 0` (`cur.rowcount == 1`) and updates `leads` (`visit_slot`, `status = 'booked'`) in the same atomic transaction.
+- **Timezone-aware IST handling (`app/tools.py`, lines 8, 36–57):**
+  - Switched `IST` to `ZoneInfo("Asia/Kolkata")`.
+  - `_parse_slot_datetime` parses `data/slots.json` datetimes directly with `tzinfo=IST` (without `timezone.utc` conversion), so `10:00` formats as `10:00 AM`.
+  - `get_available_slots()` reads from `db.list_slots()` and compares timezone-aware IST slot times against `_now_ist()` (`datetime.now(IST)`), removing `datetime.utcnow()`.
+
+### Regression Tests Added (`tests/test_booking.py`)
+Using temporary SQLite databases and mocked `agent.respond`:
+1. `test_book_slot_successfully`
+2. `test_booking_persists_across_restart_and_db_reinit`
+3. `test_existing_bookings_not_overwritten_during_init_db`
+4. `test_concurrent_double_booking_allows_only_one_customer`
+5. `test_booked_slot_is_not_returned_as_available`
+6. `test_unqualified_and_already_booked_leads_cannot_book`
+7. `test_invalid_slot_id_rejected_safely`
+8. `test_ist_slot_formatting_shows_exact_ist_time`
+9. `test_past_slots_excluded_using_ist_clock`
+10. `test_webhook_booking_persists_across_restart_without_real_llm`
+
+### Complete Test Suite Results
+Ran `venv/bin/python -m pytest -v`:
+- `28 passed` (`10` in `tests/test_booking.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).

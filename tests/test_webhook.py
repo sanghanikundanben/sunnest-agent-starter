@@ -1,6 +1,9 @@
-from datetime import datetime, timedelta, timezone
+import logging
+import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -243,13 +246,26 @@ def test_existing_endpoints_and_response_contract(client, monkeypatch):
     assert "messages" in detail.json()
 
 
-def test_stale_processing_message_is_reclaimed(client, monkeypatch):
-    stale_time = (datetime.now(timezone.utc) - timedelta(seconds=db.PROCESSING_TIMEOUT_SECONDS + 30)).isoformat()
+def test_expired_lease_processing_message_is_reclaimed(client, monkeypatch):
+    past_created = (
+        datetime.now(timezone.utc) - timedelta(seconds=db.PROCESSING_LEASE_SECONDS + 60)
+    ).isoformat()
+    expired_lease = (
+        datetime.now(timezone.utc) - timedelta(seconds=30)
+    ).isoformat()
     with db.get_conn() as conn:
         conn.execute(
-            "INSERT INTO processed_messages (message_id, phone, status, created_at, updated_at) "
-            "VALUES (?, ?, 'processing', ?, ?)",
-            ("wamid.stale", "+919800000001", stale_time, stale_time),
+            "INSERT INTO processed_messages "
+            "(message_id, phone, status, processing_token, lease_expires_at, created_at, updated_at) "
+            "VALUES (?, ?, 'processing', ?, ?, ?, ?)",
+            (
+                "wamid.stale",
+                "+919800000001",
+                "abandoned-token",
+                expired_lease,
+                past_created,
+                past_created,
+            ),
         )
     conn.close()
 
@@ -262,3 +278,179 @@ def test_stale_processing_message_is_reclaimed(client, monkeypatch):
     saved = db.get_processed_message("wamid.stale")
     assert saved["status"] == "completed"
     assert saved["reply"] == "Recovered stale message"
+
+
+def test_active_processing_after_120s_not_reclaimed(client, monkeypatch):
+    """A message started >120s ago with an active lease must not be processed twice."""
+    started_at = datetime.now(timezone.utc) - timedelta(seconds=135)
+    claim = db.claim_message("wamid.long135", "+919800000001")
+    assert claim["action"] == "process"
+    token = claim["processing_token"]
+
+    # Backdate created_at beyond 120s, then renew lease to simulate active long-running work.
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE processed_messages SET created_at = ? WHERE message_id = ?",
+            (started_at.isoformat(), "wamid.long135"),
+        )
+    conn.close()
+    assert db.renew_message_lease("wamid.long135", token) is True
+
+    calls = []
+    monkeypatch.setattr(agent, "respond", lambda phone, text: calls.append(text) or "Should not run")
+
+    res = client.post("/webhook/message", json=_payload("wamid.long135"))
+    assert res.status_code == 503
+    assert set(res.json().keys()) == {"reply", "lead_status"}
+    assert calls == []
+
+
+def test_slow_ai_response_renews_lease_and_blocks_duplicate(client, monkeypatch):
+    """While agent.respond runs past the initial lease window, renewal keeps ownership intact."""
+    monkeypatch.setattr(db, "PROCESSING_LEASE_SECONDS", 0.25)
+    monkeypatch.setattr(db, "LEASE_RENEWAL_INTERVAL_SECONDS", 0.05)
+
+    calls = []
+    started = threading.Event()
+
+    def slow_respond(phone, text):
+        calls.append(text)
+        started.set()
+        time.sleep(0.55)
+        return "Slow AI reply"
+
+    monkeypatch.setattr(agent, "respond", slow_respond)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(
+            lambda: client.post("/webhook/message", json=_payload("wamid.slow_renew"))
+        )
+        started.wait(timeout=2)
+        # Wait past the initial 0.25s lease so only lease renewal prevents reclamation.
+        time.sleep(0.35)
+        res_dup = client.post("/webhook/message", json=_payload("wamid.slow_renew"))
+        res_first = f1.result(timeout=5)
+
+    assert len(calls) == 1
+    assert res_dup.status_code == 503
+    assert set(res_dup.json().keys()) == {"reply", "lead_status"}
+    assert res_first.status_code == 200
+    assert res_first.json() == {"reply": "Slow AI reply", "lead_status": "new"}
+
+
+def test_stale_worker_cannot_overwrite_or_fail_newer_attempt(client):
+    c1 = db.claim_message("wamid.fenced", "+919800000001", lease_seconds=60)
+    assert c1["action"] == "process"
+    token1 = c1["processing_token"]
+
+    # Force lease expiration so a second worker legitimately reclaims the message.
+    expired = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE processed_messages SET lease_expires_at = ? WHERE message_id = ?",
+            (expired, "wamid.fenced"),
+        )
+    conn.close()
+
+    c2 = db.claim_message("wamid.fenced", "+919800000001", lease_seconds=60)
+    assert c2["action"] == "process"
+    token2 = c2["processing_token"]
+    assert token2 != token1
+
+    # Old worker cannot mark failed or overwrite while worker 2 owns it or after worker 2 completes it.
+    assert db.mark_message_failed("wamid.fenced", token1) is False
+    assert db.complete_message("wamid.fenced", "Stale worker reply", "new", token1) is False
+
+    assert db.complete_message("wamid.fenced", "Newer worker reply", "qualified", token2) is True
+    assert db.complete_message("wamid.fenced", "Stale overwrite", "disqualified", token1) is False
+    assert db.mark_message_failed("wamid.fenced", token1) is False
+
+    saved = db.get_processed_message("wamid.fenced")
+    assert saved["status"] == "completed"
+    assert saved["reply"] == "Newer worker reply"
+    assert saved["lead_status"] == "qualified"
+
+
+def test_slow_stale_webhook_does_not_overwrite_newer_worker(client, monkeypatch):
+    worker1_entered = threading.Event()
+    release_worker1 = threading.Event()
+
+    def respond_impl(phone, text):
+        if text == "first-slow":
+            worker1_entered.set()
+            release_worker1.wait(timeout=5)
+            return "Stale worker reply"
+        db.get_lead(phone)
+        db.update_lead(phone, status="qualified")
+        return "Newer winner reply"
+
+    monkeypatch.setattr(agent, "respond", respond_impl)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        f1 = pool.submit(
+            lambda: client.post(
+                "/webhook/message", json=_payload("wamid.e2e_fence", text="first-slow")
+            )
+        )
+        assert worker1_entered.wait(timeout=2)
+
+        # Simulate worker 1 losing its lease and worker 2 taking over and finishing.
+        expired = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+        with db.get_conn() as conn:
+            conn.execute(
+                "UPDATE processed_messages SET lease_expires_at = ? WHERE message_id = ?",
+                (expired, "wamid.e2e_fence"),
+            )
+        conn.close()
+
+        res2 = client.post(
+            "/webhook/message", json=_payload("wamid.e2e_fence", text="second-takeover")
+        )
+        assert res2.status_code == 200
+        assert res2.json() == {
+            "reply": "Newer winner reply",
+            "lead_status": "qualified",
+        }
+
+        release_worker1.set()
+        res1 = f1.result(timeout=5)
+
+    assert res1.status_code == 200
+    assert res1.json() == {
+        "reply": "Newer winner reply",
+        "lead_status": "qualified",
+    }
+    saved = db.get_processed_message("wamid.e2e_fence")
+    assert saved["reply"] == "Newer winner reply"
+    assert saved["lead_status"] == "qualified"
+
+
+def test_db_failure_during_mark_message_failed_logs_both_and_returns_500(
+    client, monkeypatch, caplog
+):
+    def failing_respond(phone, text):
+        raise RuntimeError("LLM upstream exploded")
+
+    def failing_mark_failed(message_id, processing_token):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    def failing_lead_status(phone):
+        raise sqlite3.OperationalError("db unavailable")
+
+    monkeypatch.setattr(agent, "respond", failing_respond)
+    monkeypatch.setattr(db, "mark_message_failed", failing_mark_failed)
+    monkeypatch.setattr(db, "get_lead_status", failing_lead_status)
+
+    with caplog.at_level(logging.ERROR):
+        res = client.post("/webhook/message", json=_payload("wamid.double_fail"))
+
+    assert res.status_code == 500
+    assert res.json() == {
+        "reply": "Sorry, something went wrong, please try again.",
+        "lead_status": "new",
+    }
+    log_text = caplog.text
+    assert "LLM upstream exploded" in log_text
+    assert "Secondary database error while marking message_id=wamid.double_fail failed" in log_text
+    assert "disk I/O error" in log_text
+    assert "Secondary database error while reading lead_status" in log_text
