@@ -157,5 +157,57 @@ Using temporary SQLite databases:
 - `test_ai_cannot_mark_unqualified_lead_as_qualified_or_book`
 
 ### Complete Test Suite Results
-Ran `venv/bin/python -m pytest -v`:
+Ran `venv/bin/python -m pytest -q`:
 - `105 passed` (`10` in `tests/test_booking.py`, `77` in `tests/test_qualification.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).
+
+---
+
+## 4. AI Agent Reliability (System Prompt Slicing, Multi-Tool Execution, Loop Guard & History Consistency)
+
+### Root Cause
+1. **System prompt dropped in long conversations (`app/agent.py`, `build_messages`, previously lines 14–18):**
+   - `messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history` followed by `return messages[-MAX_HISTORY:]` sliced off `messages[0]` (`SYSTEM_PROMPT`) once conversation history reached `MAX_HISTORY` (`12`), causing the agent to forget business rules (e.g., never offering discounts) and earlier customer details such as their name.
+2. **Partial tool-call execution (`app/agent.py`, `respond`, previously lines 34–48):**
+   - When the model returned multiple `msg.tool_calls` in a single response (e.g., when a customer sent all details at once), `respond()` only executed `msg.tool_calls[0]` and appended one `tool` response while appending *all* `msg.tool_calls` to the assistant message, causing the next LLM API call to fail with HTTP 400 (`"Sorry, something went wrong, please try again."`).
+   - Malformed tool JSON arguments or exceptions raised inside a tool were unhandled, crashing the turn instead of returning an error tool payload to the model.
+3. **History corruption / duplicate user turns on failure (`app/agent.py`, previously line 22):**
+   - `db.add_message(phone, "user", user_text)` ran *before* calling the LLM. If the LLM request failed and the webhook retried, the user message was inserted again, and failed turns left unpaired messages in `messages`.
+   - `build_messages()` also did not filter out non-conversational / orphaned `tool` rows if present in SQLite.
+
+### Original Behavior & Reproduction
+- When `len(history) >= MAX_HISTORY`, `build_messages(phone)[0]` was a `user`/`assistant` message instead of `SYSTEM_PROMPT`.
+- Sending a message that triggered 2+ parallel tool calls raised an API error because `tool_calls[1:]` lacked corresponding `role: "tool"` messages.
+- Automated reproduction: `tests/test_agent.py` reproduces long-chat prompt retention, parallel tool calls, unknown/failing/malformed tool calls, iteration limits, orphaned tool-row filtering, and failed-LLM retry history consistency.
+
+### Files Modified
+- `app/config.py`
+- `app/db.py`
+- `app/agent.py`
+- `tests/test_agent.py` (new)
+- `FIXES.md`
+
+### Technical Solution
+- **System prompt & lead memory preservation (`app/agent.py`, `_format_lead_context` lines 22–43, `build_messages` lines 46–57):**
+  - `build_messages()` now filters `db.get_history(phone)` to valid `user`/`assistant` messages, slices `conv_history[-MAX_HISTORY:]` only, and always keeps the `system` prompt at index `0`.
+  - Appends an authoritative `[Known customer record]` summary from `db.get_existing_lead(phone)` when lead fields exist so long conversations never forget the customer's name or current qualification state.
+- **Complete multi-tool-call execution (`app/agent.py`, `_serialize_tool_call` lines 60–70, `_execute_tool_call` lines 73–104, `respond` lines 133–150):**
+  - Appends the assistant message with all `tool_calls` first, then iterates over **every** `call` in `msg.tool_calls`, safely parses JSON arguments, executes `tools.run_tool(...)` inside `try/except`, and appends a matching `{"role": "tool", "tool_call_id": call.id, "content": json.dumps(result)}` message for every tool call (including unknown tools, malformed JSON, or tool exceptions).
+- **Configurable iteration cap (`app/config.py`, `MAX_AGENT_ITERATIONS` line 15; `app/agent.py`, lines 111–162):**
+  - Bounds the tool loop to `MAX_AGENT_ITERATIONS` (default `5`), logs a warning without exposing secrets if reached, and returns `FALLBACK_REPLY`.
+- **Atomic conversation turn persistence (`app/db.py`, `get_existing_lead` lines 301–305, `add_conversation_turn` lines 362–379; `app/agent.py`, lines 152–162):**
+  - Keeps `user_text` and intermediate `tool_calls`/`tool` messages in memory during the loop and persists the `(user, assistant)` pair atomically via `db.add_conversation_turn()` only when a final reply (or fallback) is produced—preventing duplicate user turns or orphaned tool calls if an LLM call fails.
+
+### Regression Tests Added (`tests/test_agent.py`)
+Using temporary SQLite databases and mocked LLM responses:
+1. `test_build_messages_preserves_system_prompt_when_history_exceeds_max`
+2. `test_build_messages_empty_history_and_long_chat_name_retention`
+3. `test_multiple_tool_calls_all_executed_with_matching_ids`
+4. `test_unknown_tool_and_tool_exceptions_handled_safely`
+5. `test_max_iterations_limit_stops_loop_and_persists_clean_history`
+6. `test_history_ordering_and_orphaned_tool_messages_filtered`
+7. `test_failed_ai_response_does_not_corrupt_or_duplicate_history`
+8. `test_agent_cannot_bypass_python_booking_and_qualification_rules`
+
+### Complete Test Suite Results
+Ran `venv/bin/python -m pytest -v`:
+- `113 passed`, `0 failed` (`8` in `tests/test_agent.py`, `10` in `tests/test_booking.py`, `77` in `tests/test_qualification.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).

@@ -12,3 +12,4 @@ DB_PATH = os.getenv("DB_PATH", "sunnest.db")
 SERVICE_AREA = ["ahmedabad", "gandhinagar", "vadodara", "surat", "rajkot"]
 MIN_BILL = 1500
 MAX_HISTORY = 12
+MAX_AGENT_ITERATIONS = int(os.getenv("MAX_AGENT_ITERATIONS", "5"))

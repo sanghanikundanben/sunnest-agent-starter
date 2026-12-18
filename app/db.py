@@ -298,6 +298,13 @@ def get_lead_status(phone):
         return row["status"] if row else "new"
 
 
+def get_existing_lead(phone):
+    """Return existing lead dict without creating a new row."""
+    with _tx() as conn:
+        row = conn.execute("SELECT * FROM leads WHERE phone = ?", (phone,)).fetchone()
+        return dict(row) if row else None
+
+
 def get_lead(phone):
     with _tx(immediate=True) as conn:
         row = conn.execute("SELECT * FROM leads WHERE phone = ?", (phone,)).fetchone()
@@ -344,15 +351,36 @@ def all_leads():
 
 
 def add_message(phone, role, content):
-    with get_conn() as conn:
+    text = content if isinstance(content, str) else json.dumps(content)
+    with _tx(immediate=True) as conn:
         conn.execute(
             "INSERT INTO messages (phone, role, content, created_at) VALUES (?, ?, ?, ?)",
-            (phone, role, content if isinstance(content, str) else json.dumps(content), now()),
+            (phone, role, text, now()),
+        )
+
+
+def add_conversation_turn(phone, user_text, assistant_reply):
+    """Persist a user+assistant turn atomically in strict chronological order."""
+    timestamp = now()
+    user_content = user_text if isinstance(user_text, str) else json.dumps(user_text)
+    assistant_content = (
+        assistant_reply
+        if isinstance(assistant_reply, str)
+        else json.dumps(assistant_reply)
+    )
+    with _tx(immediate=True) as conn:
+        conn.execute(
+            "INSERT INTO messages (phone, role, content, created_at) VALUES (?, 'user', ?, ?)",
+            (phone, user_content, timestamp),
+        )
+        conn.execute(
+            "INSERT INTO messages (phone, role, content, created_at) VALUES (?, 'assistant', ?, ?)",
+            (phone, assistant_content, timestamp),
         )
 
 
 def get_history(phone):
-    with get_conn() as conn:
+    with _tx() as conn:
         rows = conn.execute(
             "SELECT role, content FROM messages WHERE phone = ? ORDER BY id", (phone,)
         ).fetchall()
