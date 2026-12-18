@@ -211,3 +211,30 @@ Using temporary SQLite databases and mocked LLM responses:
 ### Complete Test Suite Results
 Ran `venv/bin/python -m pytest -v`:
 - `113 passed`, `0 failed` (`8` in `tests/test_agent.py`, `10` in `tests/test_booking.py`, `77` in `tests/test_qualification.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).
+
+---
+
+## 5. Unsupported Booking Confirmation Claims (Rescheduling & Uncollected Address)
+
+### Root Cause
+- `SYSTEM_PROMPT` in `app/prompts.py` (previously lines 11–18), which `app/agent.py` injects via `build_messages()` (lines 46–57), prohibited inventing prices, discounts, subsidy amounts, or slots, but did not prohibit promising unsupported capabilities like rescheduling an appointment or claiming a technician will visit a customer's street address (when only `city` is collected and stored, and no rescheduling tool exists).
+
+### Files Modified
+- `app/prompts.py`
+- `tests/test_agent.py`
+- `FIXES.md`
+
+### Technical Solution
+- Updated `SYSTEM_PROMPT` in `app/prompts.py` (lines 15–17) to explicitly instruct the assistant:
+  - Never promise or offer to reschedule an appointment (direct customers to `handoff_to_human` instead if they ask to change a booked visit).
+  - Never claim a technician or team will visit or meet at a specific address (since only `city` is collected/stored).
+  - Only state facts and make promises explicitly supported by the available tools and `data/faq.md`.
+- Kept the API contract, backend tools, database schema, and `app/agent.py` orchestration unchanged without adding rescheduling or address-collection functionality.
+
+### Regression Tests Added (`tests/test_agent.py`)
+1. `test_system_prompt_forbids_rescheduling_and_uncollected_address_claims`
+2. `test_booking_turn_passes_unsupported_claim_guardrails_and_preserves_tools`
+
+### Complete Test Suite Results
+Ran `venv/bin/python -m pytest -v`:
+- `115 passed`, `0 failed` (`10` in `tests/test_agent.py`, `10` in `tests/test_booking.py`, `77` in `tests/test_qualification.py`, `4` in `tests/test_tools.py`, `14` in `tests/test_webhook.py`).

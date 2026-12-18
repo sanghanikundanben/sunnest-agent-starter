@@ -358,3 +358,89 @@ def test_agent_cannot_bypass_python_booking_and_qualification_rules(
     assert book_out["ok"] is False
     assert db.get_slot("S1")["booked"] == 0
     assert db.get_lead(phone)["status"] == "out_of_area"
+
+
+def test_system_prompt_forbids_rescheduling_and_uncollected_address_claims(
+    isolated_db, monkeypatch
+):
+    phone = "+919800000309"
+    monkeypatch.setattr(agent, "MAX_HISTORY", 4)
+
+    # Even after a long conversation and booking, system prompt retains strict boundaries.
+    tools.save_lead_details(
+        phone,
+        name="Kavita",
+        city="Ahmedabad",
+        roof_ownership="own",
+        monthly_bill="3600",
+        timeline="1 month",
+    )
+    for i in range(6):
+        db.add_conversation_turn(phone, f"turn-{i}", f"reply-{i}")
+
+    messages = agent.build_messages(phone)
+    sys_prompt = messages[0]["content"]
+    lower_prompt = sys_prompt.lower()
+
+    assert "never promise or offer to reschedule" in lower_prompt
+    assert "never claim a technician or team will visit or meet at a specific address" in lower_prompt
+    assert "only state facts and make promises explicitly supported by the available tools and the faq" in lower_prompt
+    # Only city is stored in customer context, never a street address.
+    assert "city=Ahmedabad" in sys_prompt
+    assert "address=" not in sys_prompt
+
+
+def test_booking_turn_passes_unsupported_claim_guardrails_and_preserves_tools(
+    isolated_db, monkeypatch
+):
+    phone = "+919800000310"
+    captured_system_prompts = []
+
+    # Verify backend tools still do not expose address collection or rescheduling.
+    tool_names = [s["function"]["name"] for s in tools.TOOL_SCHEMAS]
+    assert "reschedule" not in " ".join(tool_names).lower()
+    save_props = next(
+        s["function"]["parameters"]["properties"]
+        for s in tools.TOOL_SCHEMAS
+        if s["function"]["name"] == "save_lead_details"
+    )
+    assert "address" not in save_props
+
+    tools.save_lead_details(
+        phone,
+        name="Meera",
+        city="Surat",
+        roof_ownership="own",
+        monthly_bill="4500",
+        timeline="1 month",
+    )
+
+    call_num = 0
+
+    def fake_create(**kwargs):
+        nonlocal call_num
+        captured_system_prompts.append(kwargs["messages"][0]["content"])
+        call_num += 1
+        if call_num == 1:
+            return _make_response(
+                tool_calls=[
+                    _make_tool_call(
+                        "tc_book_s5",
+                        "book_site_visit",
+                        json.dumps({"slot_id": "S5"}),
+                    )
+                ]
+            )
+        return _make_response(
+            content="Your free 45-minute site visit in Surat is confirmed for Wednesday 23 December, 10:00 AM."
+        )
+
+    monkeypatch.setattr(agent.client.chat.completions, "create", fake_create)
+
+    reply = agent.respond(phone, "Please book Wednesday 10 AM")
+    assert "reschedule" not in reply.lower()
+    assert "address" not in reply.lower()
+    assert len(captured_system_prompts) == 2
+    for prompt_text in captured_system_prompts:
+        assert "Never promise or offer to reschedule" in prompt_text
+        assert "Never claim a technician or team will visit or meet at a specific address" in prompt_text
